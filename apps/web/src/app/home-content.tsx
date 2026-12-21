@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { Catalog } from "./catalog";
+import { LifeEventScreener } from "./life-event-screener";
 import { useI18n } from "./locale-provider";
 import { Icon } from "./ui-icon";
 
@@ -18,7 +19,8 @@ export function HomeContent() {
           </h1>
           <p>{t("home.subtitle")}</p>
           <div className="hero-actions">
-            <a className="button primary" href="#browse">{t("home.explore")} <Icon name="arrow" /></a>
+            <a className="button primary" href="#screen">{t("home.screen")} <Icon name="arrow" /></a>
+            <a className="quiet-link" href="#browse">{t("home.explore")} <Icon name="arrow" /></a>
             <Link className="quiet-link" href="/workspace/">{t("home.contribute")} <Icon name="arrow" /></Link>
           </div>
           <p className="hero-meta">
@@ -62,6 +64,14 @@ export function HomeContent() {
       </section>
 
       <div className="shell content">
+        <section id="screen" className="screener-section" aria-labelledby="screen-heading">
+          <div className="section-heading">
+            <h2 id="screen-heading">{t("screener.heading")}</h2>
+            <p>{t("screener.subtitle")}</p>
+          </div>
+          <LifeEventScreener />
+        </section>
+
         <section id="browse" aria-labelledby="browse-heading">
           <div className="section-heading">
             <h2 id="browse-heading">{t("browse.heading")}</h2>

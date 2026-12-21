@@ -295,6 +295,9 @@ setFacets(page.facets);
   return (
     <div className="catalog">
       <div className="filter-panel panel">
+        <p className="screener-callout">
+          <a href="#screen">{t("screener.catalog_link")}</a>
+        </p>
         <label className="search-field">{t("catalog.search_label")}<span className="search-input">
           <Icon name="search" />
           <input type="search" value={query} onChange={(event) => change({ ...filters, query: event.target.value })} placeholder={t("catalog.search_placeholder")} />

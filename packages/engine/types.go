@@ -55,8 +55,11 @@ type InputSpec struct {
 }
 
 // ParameterValue is an effective-dated constant value.
+// From is inclusive. To is an optional inclusive sunset date; an empty To
+// keeps the value in force after From, matching older rulepacks.
 type ParameterValue struct {
 	From  string `json:"from" yaml:"from"`
+	To    string `json:"to,omitempty" yaml:"to,omitempty"`
 	Value any    `json:"value" yaml:"value"`
 }
 
@@ -125,11 +128,15 @@ type VerifyItem struct {
 }
 
 // Hint represents a deterministic counterfactual suggestion on a mutable input.
+// Field2 is set only when two inputs must change together to restore eligibility.
 type Hint struct {
 	Field      string `json:"field"`
 	Change     string `json:"change"` // set_to | at_most | at_least
 	Value      any    `json:"value"`
 	MessageKey string `json:"message_key"`
+	Field2     string `json:"field2,omitempty"`
+	Change2    string `json:"change2,omitempty"`
+	Value2     any    `json:"value2,omitempty"`
 }
 
 // Decision is the deterministic output contract of Evaluate.

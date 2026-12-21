@@ -18,6 +18,7 @@ export function SiteHeader({ showWorkspace }: { showWorkspace: boolean }) {
             Kenri
           </Link>
           <nav aria-label={t("nav.main_label")}>
+            <Link href="/#screen">{t("nav.screen")}</Link>
             <Link href="/#browse">{t("nav.programs")}</Link>
             <Link href="/#updates">{t("nav.updates")}</Link>
           </nav>
@@ -28,7 +29,7 @@ export function SiteHeader({ showWorkspace }: { showWorkspace: boolean }) {
                 {t("nav.workspace")} <Icon name="arrow" />
               </Link>
             ) : (
-              <Link className="button nav-action" href="/#checks">
+              <Link className="button nav-action" href="/#screen">
                 {t("nav.private_checks")} <Icon name="arrow" />
               </Link>
             )}
@@ -53,6 +54,7 @@ export function SiteFooter({ showWorkspace }: { showWorkspace: boolean }) {
           <p>{t("footer.tagline")}</p>
         </div>
         <nav aria-label={t("footer.nav_label")}>
+          <Link href="/#screen">{t("nav.screen")}</Link>
           <Link href="/#browse">{t("nav.programs")}</Link>
           <Link href="/#updates">{t("nav.updates")}</Link>
           {showWorkspace && (

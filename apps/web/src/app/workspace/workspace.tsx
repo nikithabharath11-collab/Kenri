@@ -30,7 +30,7 @@ interface RoleEvent extends Event {
   actor: { display_name: string } | null;
   subject: { display_name: string } | null;
 }
-interface Candidate { source: string; title: string; category: string; refreshed_at: string }
+interface Candidate { source: string; title: string; category: string; region: string; authority: string; jurisdiction: string; refreshed_at: string }
 interface CoverageCount { name: string; total: number }
 interface ApproachingReviewScheme {
   id: string;
@@ -230,7 +230,7 @@ function Dashboard({ client, pendingProgram, onClearProgram }: {
       }
       if (totals.error) setError(totals.error.message);
       else setCounts(Object.fromEntries((totals.data as Array<{ status: Status; total: number }>).map(({ status, total }) => [status, total])));
-      const staged = await client.from("workspace_imports").select("source,title,category,refreshed_at")
+      const staged = await client.from("workspace_imports").select("source,title,category,region,authority,jurisdiction,refreshed_at")
         .order("refreshed_at", { ascending: false }).order("title").limit(100);
       if (!active) return;
       if (staged.error) setError(staged.error.message);
@@ -847,10 +847,10 @@ function Dashboard({ client, pendingProgram, onClearProgram }: {
       {showEditorial && workspaceTab === "imports" && (
         <section id="workspace-panel-imports" role="tabpanel" aria-labelledby="workspace-tab-imports" className="panel workspace-members">
           <h2>Source import queue</h2>
-          <p>Claim an imported official guide to create a private draft. Verify the official source before submitting it.</p>
+          <p>Review imported guides before claiming one as a private draft. Imported provenance is shown; verify the official source independently before submitting it.</p>
           {inbox.length ? <ul className="workspace-imports">
             {inbox.map((candidate) => <li key={candidate.source}>
-              <span><a href={candidate.source} rel="noreferrer">{candidate.title}</a><small> · {candidate.category}</small></span>
+              <span><a href={candidate.source} rel="noreferrer">{candidate.title}</a><small> · {candidate.category} · {candidate.authority} ({candidate.region})</small></span>
               <button type="button" className="secondary" disabled={busy} onClick={() => {
                 if (!leaveEditor()) return;
                 void run(async () => {
