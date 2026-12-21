@@ -234,14 +234,33 @@ func (c *evalCtx) evalBinary(n *exprNode) (k3Val, error) {
 		}
 		switch n.op {
 		case "+":
+			if (ri > 0 && li > math.MaxInt64-ri) || (ri < 0 && li < math.MinInt64-ri) {
+				return k3Val{}, fmt.Errorf("integer addition overflow")
+			}
 			return knownVal(li+ri, lv.deps, rv.deps), nil
 		case "-":
+			if (ri < 0 && li > math.MaxInt64+ri) || (ri > 0 && li < math.MinInt64+ri) {
+				return k3Val{}, fmt.Errorf("integer subtraction overflow")
+			}
 			return knownVal(li-ri, lv.deps, rv.deps), nil
 		case "*":
-			return knownVal(li*ri, lv.deps, rv.deps), nil
+			if li == 0 || ri == 0 {
+				return knownVal(int64(0), lv.deps, rv.deps), nil
+			}
+			if (li == -1 && ri == math.MinInt64) || (ri == -1 && li == math.MinInt64) {
+				return k3Val{}, fmt.Errorf("integer multiplication overflow")
+			}
+			prod := li * ri
+			if prod/li != ri {
+				return k3Val{}, fmt.Errorf("integer multiplication overflow")
+			}
+			return knownVal(prod, lv.deps, rv.deps), nil
 		case "/":
 			if ri == 0 {
 				return k3Val{}, fmt.Errorf("division by zero")
+			}
+			if li == math.MinInt64 && ri == -1 {
+				return k3Val{}, fmt.Errorf("integer division overflow")
 			}
 			return knownVal(li/ri, lv.deps, rv.deps), nil
 		}
@@ -362,7 +381,7 @@ func (c *evalCtx) evalCall(n *exprNode) (k3Val, error) {
 		}
 		best, ok := toDecimal(vals[0].val)
 		if !ok {
-			// Preserve the old float-input behaviour for min/max.
+			// Convert integral inputs (int, int64, json.Number, or integral float64) to Decimal for exact comparison.
 			if iv, iok := toInt64(vals[0].val); iok {
 				best, ok = decimalFromInt(iv), true
 			}
@@ -409,6 +428,8 @@ func (c *evalCtx) evalCall(n *exprNode) (k3Val, error) {
 			return k3Val{}, fmt.Errorf("sum expects (list, string)")
 		}
 		var total int64
+		var decTotal Decimal
+		useDecimal := false
 		missingFields := map[string]struct{}{}
 		for _, m := range items {
 			raw, exists := m[field]
@@ -416,14 +437,44 @@ func (c *evalCtx) evalCall(n *exprNode) (k3Val, error) {
 				c.addMissingField(missingFields, field, used)
 				continue
 			}
+			if d, dok := raw.(Decimal); dok {
+				if !useDecimal {
+					decTotal = decimalFromInt(total)
+					useDecimal = true
+				}
+				var err error
+				decTotal, err = AddDecimal(decTotal, d.Normalize())
+				if err != nil {
+					return k3Val{}, err
+				}
+				continue
+			}
 			v, ok := toInt64(raw)
 			if !ok {
 				return k3Val{}, fmt.Errorf("sum field %q must be numeric", field)
+			}
+			if useDecimal {
+				var err error
+				decTotal, err = AddDecimal(decTotal, decimalFromInt(v))
+				if err != nil {
+					return k3Val{}, err
+				}
+				continue
+			}
+			if (v > 0 && total > math.MaxInt64-v) || (v < 0 && total < math.MinInt64-v) {
+				return k3Val{}, fmt.Errorf("integer addition overflow")
 			}
 			total += v
 		}
 		if len(missingFields) > 0 {
 			return unknownVal(missingFields), nil
+		}
+		if useDecimal {
+			norm := decTotal.Normalize()
+			if norm.Scale == 0 {
+				return knownVal(norm.Scaled, used), nil
+			}
+			return knownVal(norm, used), nil
 		}
 		return knownVal(total, used), nil
 
@@ -575,13 +626,68 @@ func resolveParameterValue(p ParameterSpec, asOf string) (any, bool) {
 	var bestFrom string
 	found := false
 	for _, pv := range p.Values {
-		if pv.From <= asOf && (!found || pv.From > bestFrom) {
+		if !parameterValueActive(pv, asOf) {
+			continue
+		}
+		if !found || pv.From > bestFrom {
 			chosen = pv.Value
 			bestFrom = pv.From
 			found = true
 		}
 	}
 	return chosen, found
+}
+
+// parameterValueActive reports whether pv applies on asOf.
+// From is inclusive. An empty To stays in force after From. A set To is
+// inclusive, so the value drops out on the following day. A To that is
+// not a real calendar date is treated as inactive rather than compared
+// as a raw string.
+func parameterValueActive(pv ParameterValue, asOf string) bool {
+	if pv.From == "" || pv.From > asOf {
+		return false
+	}
+	if pv.To == "" {
+		return true
+	}
+	// Compare parsed calendar values so an unpadded sunset such as
+	// 2026-6-30 cannot stay active after June merely because raw string
+	// order puts "2026-07-01" before "2026-6-30".
+	cmp, ok := compareISODates(asOf, pv.To)
+	if !ok {
+		return false
+	}
+	return cmp <= 0
+}
+
+func compareISODates(a, b string) (int, bool) {
+	ay, am, ad, err := parseISODate(a)
+	if err != nil {
+		return 0, false
+	}
+	by, bm, bd, err := parseISODate(b)
+	if err != nil {
+		return 0, false
+	}
+	switch {
+	case ay != by:
+		if ay < by {
+			return -1, true
+		}
+		return 1, true
+	case am != bm:
+		if am < bm {
+			return -1, true
+		}
+		return 1, true
+	case ad != bd:
+		if ad < bd {
+			return -1, true
+		}
+		return 1, true
+	default:
+		return 0, true
+	}
 }
 
 func sortedKeys(m map[string]struct{}) []string {

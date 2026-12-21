@@ -169,9 +169,13 @@ func toInt64(v any) (int64, bool) {
 	}
 }
 
+const decisionDigestDomain = "kenri:decision_digest:v1\x00"
+
 // computeDecisionDigest binds the digest to everything a reader relies on:
 // the rulepack, the inputs, the date, and the resulting outcome, per-
 // criterion results, verify list, and assurance — not just the outcome.
+// It uses an explicit domain-separation prefix so unrelated JSON hashes
+// cannot collide with a decision digest.
 func computeDecisionDigest(rpDigest string, in Inputs, asOf string, dec *Decision) string {
 	keys := make([]string, 0, len(in))
 	for k := range in {
@@ -191,7 +195,7 @@ func computeDecisionDigest(rpDigest string, in Inputs, asOf string, dec *Decisio
 	if verify == nil {
 		verify = []VerifyItem{}
 	}
-	return sha256HexJSON(struct {
+	return sha256HexDomainJSON(decisionDigestDomain, struct {
 		RulepackDigest string            `json:"rulepack_digest"`
 		Inputs         []any             `json:"inputs"`
 		AsOf           string            `json:"as_of"`
@@ -214,4 +218,12 @@ func sha256HexJSON(v any) string {
 	b, _ := json.Marshal(v)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func sha256HexDomainJSON(domain string, v any) string {
+	b, _ := json.Marshal(v)
+	h := sha256.New()
+	_, _ = h.Write([]byte(domain))
+	_, _ = h.Write(b)
+	return hex.EncodeToString(h.Sum(nil))
 }

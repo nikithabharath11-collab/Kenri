@@ -200,6 +200,8 @@ func Load(path string) (*Document, error) {
 					pv := &cur.Values[len(cur.Values)-1]
 					if k == "from" {
 						pv.From = unquote(v)
+					} else if k == "to" && v != "null" && v != "" {
+						pv.To = unquote(v)
 					} else if k == "value" {
 						pv.Value = parseScalar(v)
 					}
@@ -324,6 +326,11 @@ func Lint(doc *Document) []string {
 	}
 	for _, p := range rp.Parameters {
 		declared[p.ID] = true
+		for _, pv := range p.Values {
+			if pv.To != "" && pv.From != "" && pv.To < pv.From {
+				errs = append(errs, fmt.Sprintf("parameter %q value to %s precedes from %s", p.ID, pv.To, pv.From))
+			}
+		}
 	}
 	for _, d := range rp.Derived {
 		declared[d.ID] = true

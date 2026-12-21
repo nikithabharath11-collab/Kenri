@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +11,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
+
+const testWorkerToken = "test-internal-secret"
 
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
@@ -41,7 +45,6 @@ func TestResolveTemplatePathJail(t *testing.T) {
 	writeFile(t, nestedFile, `{}`)
 	writeFile(t, secretFile, `{"secret":true}`)
 
-	// Normal and nested template resolution.
 	got, err := ResolveTemplatePath(root, "in.example.merit-scholarship.json")
 	if err != nil {
 		t.Fatalf("expected valid template path, got %v", err)
@@ -58,7 +61,6 @@ func TestResolveTemplatePathJail(t *testing.T) {
 		t.Fatalf("expected valid nested template path, got %v", err)
 	}
 
-	// Traversal, absolute, empty, malformed, and missing paths.
 	cases := []string{
 		"",
 		"   ",
@@ -111,22 +113,31 @@ func TestResolveTemplatePathSymlinks(t *testing.T) {
 	})
 }
 
-func TestHealthzEndpoint(t *testing.T) {
-	mux := NewMux(t.TempDir())
+func TestHealthReadyMetricsEndpoints(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "sample.json"), `{"scheme_id":"s1","version":"1.0.0","fields":{}}`)
 
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
+	metrics := &WorkerMetrics{}
+	metrics.RenderRequests.Add(3)
+	idx, err := BuildTemplateIndex(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := NewMuxWithConfig(WorkerConfig{
+		AuthToken: testWorkerToken,
+		Index:     idx,
+		Metrics:   metrics,
+	})
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", rec.Code)
-	}
-	var body map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode healthz: %v", err)
-	}
-	if body["status"] != "ok" {
-		t.Fatalf("unexpected healthz body: %v", body)
+	for path, want := range map[string]int{"/healthz": 200, "/readyz": 200, "/metrics": 200} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != want {
+			t.Fatalf("%s: got %d, want %d (%s)", path, rec.Code, want, rec.Body.String())
+		}
+		if path == "/metrics" && !strings.Contains(rec.Body.String(), "kenri_worker_render_requests_total 3") {
+			t.Fatalf("unexpected /metrics output: %s", rec.Body.String())
+		}
 	}
 
 	postReq := httptest.NewRequest(http.MethodPost, "/healthz", nil)
@@ -135,9 +146,16 @@ func TestHealthzEndpoint(t *testing.T) {
 	if postRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for POST /healthz, got %d", postRec.Code)
 	}
+
+	unready := NewMuxWithConfig(WorkerConfig{AuthToken: testWorkerToken, IndexErr: errTemplateNotFound})
+	rec := httptest.NewRecorder()
+	unready.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for unready /readyz, got %d", rec.Code)
+	}
 }
 
-func TestRenderEndpoint(t *testing.T) {
+func TestRenderEndpointAndAuth(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "sample.json"), `{
 		"scheme_id": "in.example.merit-scholarship",
@@ -148,17 +166,42 @@ func TestRenderEndpoint(t *testing.T) {
 			"optional_note": { "from": "note", "required": false }
 		}
 	}`)
-	mux := NewMux(root)
+	mux := NewMux(root, testWorkerToken)
 
-	t.Run("renders valid packet", func(t *testing.T) {
-		payload := `{"template":"sample.json","data":{"dob":"2005-01-15","income":100000}}`
-		req := httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(payload))
-		req.Header.Set("Content-Type", "application/json")
+	authPost := func(body, contentType, auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
+		return rec
+	}
 
+	t.Run("rejects missing and invalid auth", func(t *testing.T) {
+		payload := `{"template":"sample.json","data":{"dob":"2005-01-15","income":100000}}`
+		for _, auth := range []string{"", "Basic abc", "Bearer wrong-token", "Bearer "} {
+			rec := authPost(payload, "application/json", auth)
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("auth %q: expected 401, got %d", auth, rec.Code)
+			}
+			if strings.Contains(rec.Body.String(), testWorkerToken) {
+				t.Fatal("secret token leaked in error response")
+			}
+		}
+	})
+
+	t.Run("renders valid authenticated packet with security headers", func(t *testing.T) {
+		payload := `{"template":"sample.json","data":{"dob":"2005-01-15","income":100000}}`
+		rec := authPost(payload, "application/json", "Bearer "+testWorkerToken)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("missing security headers: %v", rec.Header())
 		}
 		var resp RenderResponse
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
@@ -179,10 +222,7 @@ func TestRenderEndpoint(t *testing.T) {
 	})
 
 	t.Run("rejects unsupported content type", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(`{}`))
-		req.Header.Set("Content-Type", "text/plain")
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
+		rec := authPost(`{}`, "text/plain", "Bearer "+testWorkerToken)
 		if rec.Code != http.StatusUnsupportedMediaType {
 			t.Fatalf("expected 415, got %d", rec.Code)
 		}
@@ -190,10 +230,7 @@ func TestRenderEndpoint(t *testing.T) {
 
 	t.Run("rejects malformed JSON and unknown fields", func(t *testing.T) {
 		for _, body := range []string{`{`, ``, `{"template":"sample.json","data":{},"extra":1}`} {
-			req := httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, req)
+			rec := authPost(body, "application/json", "Bearer "+testWorkerToken)
 			if rec.Code != http.StatusBadRequest {
 				t.Errorf("expected 400 for body %q, got %d", body, rec.Code)
 			}
@@ -202,10 +239,7 @@ func TestRenderEndpoint(t *testing.T) {
 
 	t.Run("rejects oversized request body", func(t *testing.T) {
 		oversized := `{"template":"sample.json","data":{"blob":"` + strings.Repeat("a", maxRequestBodyBytes+100) + `"}}`
-		req := httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(oversized))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
+		rec := authPost(oversized, "application/json", "Bearer "+testWorkerToken)
 		if rec.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("expected 413, got %d", rec.Code)
 		}
@@ -213,10 +247,7 @@ func TestRenderEndpoint(t *testing.T) {
 
 	t.Run("rejects missing required field", func(t *testing.T) {
 		payload := `{"template":"sample.json","data":{"dob":"2005-01-15"}}`
-		req := httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(payload))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
+		rec := authPost(payload, "application/json", "Bearer "+testWorkerToken)
 		if rec.Code != http.StatusUnprocessableEntity {
 			t.Fatalf("expected 422, got %d", rec.Code)
 		}
@@ -224,10 +255,7 @@ func TestRenderEndpoint(t *testing.T) {
 
 	t.Run("returns 404 for missing template without leaking paths", func(t *testing.T) {
 		payload := `{"template":"missing.json","data":{}}`
-		req := httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(payload))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
+		rec := authPost(payload, "application/json", "Bearer "+testWorkerToken)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("expected 404, got %d", rec.Code)
 		}
@@ -236,17 +264,14 @@ func TestRenderEndpoint(t *testing.T) {
 		}
 	})
 
-	t.Run("handles concurrent requests safely", func(t *testing.T) {
+	t.Run("handles concurrent requests safely against cached index", func(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				payload := `{"template":"sample.json","data":{"dob":"2005-01-15","income":50000}}`
-				req := httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(payload))
-				req.Header.Set("Content-Type", "application/json")
-				rec := httptest.NewRecorder()
-				mux.ServeHTTP(rec, req)
+				rec := authPost(payload, "application/json", "Bearer "+testWorkerToken)
 				if rec.Code != http.StatusOK {
 					t.Errorf("concurrent request expected 200, got %d", rec.Code)
 				}
@@ -254,6 +279,57 @@ func TestRenderEndpoint(t *testing.T) {
 		}
 		wg.Wait()
 	})
+}
+
+func TestAuthorizeBearer(t *testing.T) {
+	if authorizeBearer("", "Bearer anything") {
+		t.Fatal("empty expected token must fail closed")
+	}
+	if !authorizeBearer("secret-1", "Bearer secret-1") {
+		t.Fatal("matching bearer token must pass")
+	}
+	if authorizeBearer("secret-1", "Bearer secret-2") {
+		t.Fatal("mismatched bearer token must fail")
+	}
+}
+
+func TestTemplateIndexReusesCache(t *testing.T) {
+	root := t.TempDir()
+	tplPath := filepath.Join(root, "cached.json")
+	writeFile(t, tplPath, `{"scheme_id":"s1","version":"1.0.0","fields":{"a":{"from":"a","required":true}}}`)
+
+	idx, err := BuildTemplateIndex(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.Count() != 1 {
+		t.Fatalf("expected 1 cached template, got %d", idx.Count())
+	}
+
+	// Render should succeed from cache even without modifying disk.
+	resp, err := RenderWithIndex(idx, RenderRequest{Template: "cached.json", Data: map[string]any{"a": "ok"}})
+	if err != nil || resp.Fields["a"] != "ok" {
+		t.Fatalf("unexpected cached render result: %+v err=%v", resp, err)
+	}
+}
+
+func TestServeGracefulShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := newServer("127.0.0.1:0", NewMux(t.TempDir(), testWorkerToken))
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, srv, 2*time.Second)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected clean shutdown, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not shut down within deadline")
+	}
 }
 
 func TestRunCLI(t *testing.T) {
@@ -274,4 +350,34 @@ func TestRunCLI(t *testing.T) {
 	if !strings.Contains(out.String(), `"applicant_dob": "2006-05-01"`) {
 		t.Fatalf("unexpected CLI output: %s", out.String())
 	}
+}
+
+func FuzzResolveTemplatePath(f *testing.F) {
+	root := f.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "valid.json"), []byte(`{}`), 0o600); err != nil {
+		f.Fatalf("seed file: %v", err)
+	}
+	for _, seed := range []string{
+		"",
+		"valid.json",
+		"../secret.json",
+		"a/../../b",
+		"/etc/passwd",
+		"a\\..\\b",
+		"bad\x00path",
+		"..",
+		".",
+	} {
+		f.Add(seed)
+	}
+	rootReal, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		f.Fatalf("eval root: %v", err)
+	}
+	f.Fuzz(func(t *testing.T, rel string) {
+		got, err := ResolveTemplatePath(root, rel)
+		if err == nil && !isWithinRoot(rootReal, got) {
+			t.Fatalf("ResolveTemplatePath escaped root for %q: %s", rel, got)
+		}
+	})
 }

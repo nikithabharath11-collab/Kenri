@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { KenriClient, KenriLocalClient, KenriApiError } from './index.mjs';
+import { KenriClient, KenriLocalClient, KenriApiError, KenriWasmError } from './index.mjs';
 
 function recordingClient() {
   const calls = [];
@@ -194,4 +194,157 @@ test('KenriLocalClient rejects invalid arguments cleanly', async () => {
   await assert.rejects(() => local.evaluate({ id: 's1' }, null, '2026-12-20'), TypeError);
   await assert.rejects(() => local.evaluate({ id: 's1' }, {}, ''), TypeError);
   await assert.rejects(() => local.screen('not-an-array', {}, '2026-12-20'), TypeError);
+});
+
+test('KenriLocalClient throws KenriWasmError when WASM returns an error payload', async () => {
+  const local = new KenriLocalClient({
+    evaluator: () => JSON.stringify({ error: 'bad rulepack' }),
+  });
+
+  await assert.rejects(
+    () => local.evaluate({ id: 's1' }, {}, '2026-12-20'),
+    (err) => err instanceof KenriWasmError && err.message === 'bad rulepack',
+  );
+  await assert.rejects(
+    () => local.screen([{ id: 's1' }], {}, '2026-12-20'),
+    (err) => err instanceof KenriWasmError && err.message === 'bad rulepack',
+  );
+});
+
+test('KenriClient retries on 429 and 503 with Retry-After and stops on non-retryable errors', async () => {
+  let calls = 0;
+  const mockFetch = async () => {
+    calls++;
+    if (calls === 1) {
+      return {
+        ok: false,
+        status: 429,
+        statusText: 'Too Many Requests',
+        headers: new Headers({ 'Retry-After': '0' }),
+        json: async () => ({ error: { code: 'rate_limited', message: 'slow down' } }),
+      };
+    }
+    if (calls === 2) {
+      return {
+        ok: false,
+        status: 503,
+        statusText: 'Service Unavailable',
+        headers: new Headers(),
+        json: async () => ({ error: { code: 'unavailable', message: 'retry me' } }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({ data: { outcome: 'eligible' } }),
+    };
+  };
+
+  const client = new KenriClient('http://localhost:8080', mockFetch, {
+    maxRetries: 2,
+    retryBaseDelayMs: 1,
+    maxRetryDelayMs: 5,
+  });
+  const res = await client.evaluate({ id: 's1' }, {}, '2026-12-20');
+  assert.equal(res.data.outcome, 'eligible');
+  assert.equal(calls, 3);
+
+  let nonRetryCalls = 0;
+  const badFetch = async () => {
+    nonRetryCalls++;
+    return {
+      ok: false,
+      status: 400,
+      statusText: 'Bad Request',
+      headers: new Headers(),
+      json: async () => ({ error: { code: 'bad_request', message: 'no retry' } }),
+    };
+  };
+  const badClient = new KenriClient('http://localhost:8080', badFetch, { maxRetries: 2, retryBaseDelayMs: 1 });
+  await assert.rejects(() => badClient.listSchemes(), (err) => err instanceof KenriApiError && err.status === 400);
+  assert.equal(nonRetryCalls, 1);
+});
+
+test('KenriClient respects already-aborted per-call signal', async () => {
+  const { client } = recordingClient();
+  const controller = new AbortController();
+  controller.abort(new Error('pre-aborted'));
+  await assert.rejects(() => client.listSchemes({}, { signal: controller.signal }), /pre-aborted/);
+});
+
+test('KenriClient validates maxRetries in constructor and per-call options', async () => {
+  const { client } = recordingClient();
+  for (const bad of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => new KenriClient('http://localhost:8080', undefined, { maxRetries: bad }), RangeError);
+    await assert.rejects(() => client.listSchemes({}, { maxRetries: bad }), RangeError);
+  }
+});
+
+test('KenriClient cancels discarded retry response body and preserves mid-body abort', async () => {
+  let cancelled = false;
+  let calls = 0;
+  const mockFetch = async () => {
+    calls++;
+    if (calls === 1) {
+      return {
+        ok: false,
+        status: 429,
+        statusText: 'Too Many Requests',
+        headers: new Headers({ 'Retry-After': '0' }),
+        body: { cancel: async () => { cancelled = true; } },
+        json: async () => ({ error: { code: 'rate_limited', message: 'retry' } }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({ data: { outcome: 'eligible' } }),
+    };
+  };
+  const client = new KenriClient('http://localhost:8080', mockFetch, { maxRetries: 1, retryBaseDelayMs: 1 });
+  const res = await client.evaluate({ id: 's1' }, {}, '2026-12-20');
+  assert.equal(res.data.outcome, 'eligible');
+  assert.equal(cancelled, true);
+
+  const controller = new AbortController();
+  const abortFetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    json: async () => {
+      controller.abort(new Error('mid-body-abort'));
+      throw new Error('aborted');
+    },
+  });
+  const abortClient = new KenriClient('http://localhost:8080', abortFetch);
+  await assert.rejects(() => abortClient.listSchemes({}, { signal: controller.signal }), /mid-body-abort/);
+});
+
+test('loadWasmEngine shares promise identity and enforces expectedSha256 on reuse', async () => {
+  const { loadWasmEngine } = await import('./widget/wasm-loader.mjs');
+  const prevEval = globalThis.kenriEvaluate;
+  globalThis.kenriEvaluate = () => '{}';
+  try {
+    const first = loadWasmEngine();
+    const second = loadWasmEngine();
+    assert.equal(first, second, 'calls without expectedSha256 must return the exact same Promise');
+    assert.equal(typeof (await first), 'function');
+
+    await assert.rejects(
+      () => loadWasmEngine({ expectedSha256: '0'.repeat(64) }),
+      /integrity check failed/i,
+    );
+    await assert.rejects(
+      () => loadWasmEngine({ expectedSha256: 'not-a-hex-digest' }),
+      /Invalid expectedSha256/i,
+    );
+  } finally {
+    if (prevEval === undefined) {
+      delete globalThis.kenriEvaluate;
+    } else {
+      globalThis.kenriEvaluate = prevEval;
+    }
+  }
 });
